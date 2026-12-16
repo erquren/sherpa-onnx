@@ -10,13 +10,22 @@ on:
         required: true
         default: add-nomo-pvad
         type: string
+      macos_runner:
+        description: Host for native macOS tests (Swift and C++ build both architectures)
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-latest
+          - macos-15-intel
       full_tidy:
         description: Run the complete upstream clang-tidy matrix
         type: boolean
         default: false
   pull_request:
     branches: [ci/nomo-pvad]
-    types: [opened, synchronize, reopened]
+    # The fork-only draft also lets us test CI changes by updating its description.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -42,7 +51,7 @@ jobs:
     outputs:
       sha: ${{ steps.revision.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || inputs.source || 'add-nomo-pvad' }}
           persist-credentials: false
@@ -65,14 +74,16 @@ jobs:
         include:
           - {os: ubuntu-24.04, check: Linux}
           - {os: ubuntu-24.04, check: Lint}
-          - {os: macos-latest, check: Swift-macOS}
+          # Avoid the saturated macOS arm64 queue on automatic runs.
+          - os: ${{ inputs.macos_runner || 'macos-26-intel' }}
+            check: Swift-macOS
           - {os: ubuntu-24.04-arm, check: RKNN-arm64}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Check C and C++ style, Python and WASM syntax
@@ -89,8 +100,15 @@ jobs:
       - name: Check Swift bindings against the C header
         if: matrix.check == 'Swift-macOS'
         run: |
-          swiftc -typecheck -I . -import-objc-header swift-api-examples/SherpaOnnx-Bridging-Header.h \
-            swift-api-examples/SherpaOnnx.swift
+          echo "Native macOS tests run on $(uname -m)" >> "$GITHUB_STEP_SUMMARY"
+          swiftc --version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          for arch in x86_64 arm64; do
+            echo "Type-checking Swift for $arch"
+            swiftc -typecheck -target "$arch-apple-macosx13.0" -sdk "$sdk" -I . \
+              -import-objc-header swift-api-examples/SherpaOnnx-Bridging-Header.h \
+              swift-api-examples/SherpaOnnx.swift
+          done
       - name: Download and verify test models
         if: matrix.check == 'Linux' || matrix.check == 'Swift-macOS'
         run: |
@@ -130,6 +148,7 @@ jobs:
                      -DSHERPA_ONNX_BUILD_C_API_EXAMPLES=ON -DSHERPA_ONNX_ENABLE_BINARY=ON
                      -DPython_EXECUTABLE="$(command -v python)" -DPYTHON_EXECUTABLE="$(command -v python)")
               ;;
+            Swift-macOS) args+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64") ;;
             RKNN-arm64) args+=(-DSHERPA_ONNX_ENABLE_RKNN=ON) ;;
           esac
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -151,6 +170,9 @@ jobs:
         if: matrix.check == 'Linux' || matrix.check == 'Swift-macOS'
         run: |
           cmake --build build --parallel 3 --target nomo-pvad-model-test
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            lipo build/bin/nomo-pvad-model-test -verify_arch x86_64 arm64
+          fi
           ctest --test-dir build --no-tests=error -V -R '^nomo-pvad-model-test$' | tee nomo-test.log
           if grep -Eq '\[ *SKIPPED *\]' nomo-test.log; then exit 1; fi
       - name: Build the examples and Python extension, then test all VAD backends
@@ -164,7 +186,7 @@ jobs:
             ctest --test-dir build --no-tests=error -V -R "^$name$" | tee "$name.log"
             if grep -Eq '\[ *SKIPPED *\]|skipped=[1-9]' "$name.log"; then exit 1; fi
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && (matrix.check == 'Linux' || matrix.check == 'Swift-macOS')
         with:
           name: vad-logs-${{ matrix.check }}-${{ needs.source.outputs.sha }}
@@ -184,11 +206,11 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - run: python -m pip install clang-tidy==23.1.7
